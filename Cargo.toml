@@ -1,6 +1,6 @@
 [package]
 name = "claude-resume"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Session finder for Claude Code — search, browse, and resume conversations"
@@ -17,13 +17,6 @@ path = "src/lib.rs"
 name = "claude-resume"
 path = "src/main.rs"
 
-[features]
-default = ["semantic"]
-# Local embedding model for `-m semantic`. Disable for a smaller, faster build.
-semantic = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:hf-hub"]
-metal = ["semantic", "candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
-accelerate = ["semantic", "candle-core/accelerate", "candle-nn/accelerate", "candle-transformers/accelerate"]
-
 [dependencies]
 anyhow = "1"
 chrono = "0.4"
@@ -31,19 +24,21 @@ clap = { version = "4.5", features = ["derive"] }
 dirs = "6"
 nucleo-matcher = "0.3"
 ratatui = "0.30"
+# Same crossterm as ratatui's; `use-dev-tty` reads keys with poll(2), because macOS kqueue can't
+# watch /dev/tty, which is what a shell key binding gives the picker (it would spin forever).
+crossterm = { version = "0.29", features = ["use-dev-tty"] }
 regex = "1"
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: `init` must not reorder the keys of the user's settings.json
 serde_json = { version = "1", features = ["preserve_order"] }
+unicode-normalization = "0.1"
 unicode-segmentation = "1"
 unicode-width = "0.2"
 
-candle-core = { version = "0.10", optional = true }
-candle-nn = { version = "0.10", optional = true }
-candle-transformers = { version = "0.10", optional = true }
-tokenizers = { version = "0.22", default-features = false, features = ["onig"], optional = true }
-hf-hub = { version = "0.4", default-features = false, features = ["rustls-tls", "ureq"], optional = true }
+[target.'cfg(unix)'.dependencies]
+# The picker points stdout at the terminal while it runs when stdout is captured (`--print`).
+libc = "0.2"
 
 [dev-dependencies]
 assert_cmd = "2"

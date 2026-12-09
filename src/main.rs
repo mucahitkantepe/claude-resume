@@ -4,10 +4,9 @@ use claude_resume::paths::Paths;
 use claude_resume::search::{Mode, Searcher};
 use claude_resume::settings::{self, Retention, Settings};
 use claude_resume::store::{Progress, Store, SyncStats};
-use claude_resume::{output, resume, semantic, tui};
-use std::fs::OpenOptions;
+use claude_resume::{output, resume, tui};
 use std::io::{self, IsTerminal, Write};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::time::Instant;
 
 #[derive(Parser)]
@@ -28,6 +27,16 @@ struct Cli {
     /// Search mode the picker starts in
     #[arg(short, long, value_enum, default_value_t = Mode::Fuzzy)]
     mode: Mode,
+
+    /// Draw the picker below the prompt in this many rows (20) or share of the screen (40%),
+    /// instead of full screen
+    #[arg(long, value_name = "HEIGHT")]
+    height: Option<tui::Height>,
+
+    /// Print the resume command for the chosen session instead of running it (for shell key
+    /// bindings: the picker draws on the terminal, the command goes to stdout)
+    #[arg(long)]
+    print: bool,
 
     /// Initial query for the picker
     query: Vec<String>,
@@ -68,24 +77,14 @@ enum Cmd {
         #[arg(short, long)]
         quiet: bool,
     },
-    /// Set up semantic search: download its model (after asking) and embed every session
-    Embed {
-        /// Download the model without asking
-        #[arg(short, long)]
-        yes: bool,
-        /// How other commands start it after they sync: it never downloads, gives way to an
-        /// embed already running, and reports to claude-resume.log
-        #[arg(long, hide = true)]
-        background: bool,
-    },
     /// Stop Claude Code from deleting old sessions (sets cleanupPeriodDays in settings.json)
     Init,
-    /// Remove the index, the downloaded model and what older versions added (sessions are kept)
+    /// Remove the index and what older versions added (sessions are kept)
     Uninstall,
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(query_args(std::env::args_os().collect()));
     let paths = Paths::from_env();
     match run(cli, &paths) {
         Ok(code) => code,
@@ -102,11 +101,104 @@ fn main() -> ExitCode {
     }
 }
 
+/// Let `-word` exclusions through as query terms: `claude-resume search kafka -nightly` would
+/// otherwise be read as `-n ightly` (and `-staging` as an unknown `-s`). Every argument of the
+/// picker or of `search` that starts with `-` but isn't one of their options is moved after a
+/// `--`, keeping the order of the terms. Other subcommands are left as they are.
+fn query_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    const SUBCOMMANDS: &[&str] = &["search", "resume", "sync", "init", "uninstall", "help"];
+    const MODES: &[&str] = &["exact", "fuzzy"];
+    // (flags, options taking a value) of the picker and of `search`.
+    let picker: (&[&str], &[&str]) = (
+        &[
+            "-f",
+            "--force",
+            "--no-sync",
+            "-h",
+            "--help",
+            "-V",
+            "--version",
+            "--print",
+        ],
+        &["-m", "--mode", "--height"],
+    );
+    let search: (&[&str], &[&str]) = (
+        &["--json", "--no-sync", "-h", "--help"],
+        &["-n", "--max", "-m", "--mode"],
+    );
+    let mut iter = args.into_iter();
+    let mut out: Vec<std::ffi::OsString> = iter.next().into_iter().collect();
+    let mut terms: Vec<std::ffi::OsString> = Vec::new();
+    let mut options = picker;
+    let mut at_top = true;
+    while let Some(arg) = iter.next() {
+        let Some(s) = arg.to_str().map(str::to_owned) else {
+            terms.push(arg);
+            continue;
+        };
+        let s = s.as_str();
+        if s == "--" {
+            terms.extend(iter.by_ref());
+            break;
+        }
+        if at_top && terms.is_empty() && SUBCOMMANDS.contains(&s) {
+            out.push(arg);
+            if s != "search" {
+                out.extend(iter);
+                return out;
+            }
+            options = search;
+            at_top = false;
+            continue;
+        }
+        if !s.starts_with('-') || s == "-" {
+            terms.push(arg);
+            continue;
+        }
+        let (flags, valued) = options;
+        let attached = |name: &str, ok: &dyn Fn(&str) -> bool| {
+            s.strip_prefix(name)
+                .map(|v| v.strip_prefix('=').unwrap_or(v))
+                .is_some_and(|v| !v.is_empty() && ok(v))
+        };
+        let is_mode = |v: &str| MODES.contains(&v);
+        let is_count = |v: &str| v.chars().all(|c| c.is_ascii_digit());
+        if flags.contains(&s) {
+            out.push(arg);
+        } else if valued.contains(&s) {
+            out.push(arg);
+            out.extend(iter.next());
+        } else if attached("--height=", &|_| true)
+            || attached("--mode=", &is_mode)
+            || attached("-m", &is_mode)
+            || (valued.contains(&"-n")
+                && (attached("--max=", &is_count) || attached("-n", &is_count)))
+        {
+            out.push(arg);
+        } else {
+            terms.push(arg);
+        }
+    }
+    if !terms.is_empty() {
+        out.push("--".into());
+        out.extend(terms);
+    }
+    out
+}
+
 fn run(cli: Cli, paths: &Paths) -> Result<ExitCode> {
     let no_sync =
         cli.no_sync || std::env::var_os("CLAUDE_RESUME_NO_SYNC").is_some_and(|v| !v.is_empty());
     match cli.command {
-        None => picker(paths, cli.force, no_sync, cli.mode, &cli.query.join(" ")),
+        None => picker(
+            paths,
+            cli.force,
+            no_sync,
+            cli.mode,
+            &cli.query.join(" "),
+            cli.height.unwrap_or(tui::Height::Full),
+            cli.print,
+        ),
         Some(Cmd::Search {
             query,
             max,
@@ -115,11 +207,10 @@ fn run(cli: Cli, paths: &Paths) -> Result<ExitCode> {
         }) => {
             let mut store = Store::open(&paths.db)?;
             if !no_sync {
-                let stats = sync(&mut store, paths, false, true)?;
-                update_embeddings(&store, paths, &stats, mode == Mode::Semantic)?;
+                sync(&mut store, paths, false, true)?;
             }
             let query = query.join(" ");
-            let searcher = Searcher::new(&store, paths.models.clone())?;
+            let searcher = Searcher::new(&store)?;
             let hits = searcher.search(&query, mode)?;
             let mut out = io::stdout().lock();
             if json {
@@ -133,8 +224,7 @@ fn run(cli: Cli, paths: &Paths) -> Result<ExitCode> {
         Some(Cmd::Resume { id, print }) => {
             let mut store = Store::open(&paths.db)?;
             if !no_sync {
-                let stats = sync(&mut store, paths, false, true)?;
-                update_embeddings(&store, paths, &stats, false)?;
+                sync(&mut store, paths, false, true)?;
             }
             let session = store
                 .find(&id)?
@@ -144,60 +234,64 @@ fn run(cli: Cli, paths: &Paths) -> Result<ExitCode> {
         Some(Cmd::Sync { force, quiet }) => {
             let mut store = Store::open(&paths.db)?;
             let stats = sync(&mut store, paths, force, quiet)?;
-            update_embeddings(&store, paths, &stats, false)?;
             Ok(if stats.failed.is_empty() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
             })
         }
-        Some(Cmd::Embed { yes, background }) => {
-            if !cfg!(feature = "semantic") {
-                bail!(
-                    "this build of claude-resume has no semantic search (built without the `semantic` feature)"
-                );
-            }
-            let mut store = Store::open(&paths.db)?;
-            if background {
-                // The command that started it has just synced.
-                return Ok(match embed_stale(&store, paths, Embedding::Background) {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(e) => {
-                        log(&format!("claude-resume: {e:#}"));
-                        ExitCode::FAILURE
-                    }
-                });
-            }
-            if !no_sync {
-                sync(&mut store, paths, false, false)?;
-            }
-            if !semantic::model_cached(&paths.models) && !yes && !confirm_download()? {
-                eprintln!("Cancelled.");
-                return Ok(ExitCode::SUCCESS);
-            }
-            embed_stale(&store, paths, Embedding::Command)?;
-            Ok(ExitCode::SUCCESS)
-        }
         Some(Cmd::Init) => init(paths),
         Some(Cmd::Uninstall) => uninstall(paths),
     }
 }
 
-fn picker(paths: &Paths, force: bool, no_sync: bool, mode: Mode, query: &str) -> Result<ExitCode> {
+fn picker(
+    paths: &Paths,
+    force: bool,
+    no_sync: bool,
+    mode: Mode,
+    query: &str,
+    height: tui::Height,
+    print: bool,
+) -> Result<ExitCode> {
     let mut store = Store::open(&paths.db)?;
+    let mut updates = None;
     if !no_sync || force {
-        let stats = sync(&mut store, paths, force, false)?;
-        let searching = mode == Mode::Semantic && !query.trim().is_empty();
-        update_embeddings(&store, paths, &stats, searching)?;
+        if force || store.is_empty()? {
+            // From a key binding (--print) the "Indexed …" summary would land on the prompt line.
+            sync(&mut store, paths, force, print)?;
+        } else {
+            // Syncing first made every picker wait for the sessions that changed since the last
+            // run, seconds for a long one still being written. Show what the index has now and
+            // bring in the changes as they are indexed.
+            updates = Some(sync_in_background(paths.clone()));
+        }
     }
     if store.is_empty()? {
         bail!("no sessions found in {}", paths.projects().display());
     }
-    let searcher = Searcher::new(&store, paths.models.clone())?;
-    match tui::run(searcher, mode, query)? {
-        Some(session) => launch(&session.sid, &session.cwd, false),
+    let searcher = Searcher::new(&store)?;
+    match tui::run(searcher, mode, query, height, updates)? {
+        Some(session) => launch(&session.sid, &session.cwd, print),
+        // Like fzf: a cancelled pick is not a success, so a key binding can tell.
+        None if print => Ok(ExitCode::from(130)),
         None => Ok(ExitCode::SUCCESS),
     }
+}
+
+/// Sync on another thread (and connection); the picker hears how many sessions changed, or why
+/// it failed.
+fn sync_in_background(paths: Paths) -> std::sync::mpsc::Receiver<Result<usize, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = (|| -> Result<usize> {
+            let mut store = Store::open(&paths.db)?;
+            let stats = store.sync(&paths.projects(), false)?;
+            Ok(stats.parsed + stats.removed)
+        })();
+        let _ = tx.send(result.map_err(|e| format!("{e:#}")));
+    });
+    rx
 }
 
 fn launch(sid: &str, cwd: &str, print: bool) -> Result<ExitCode> {
@@ -254,204 +348,6 @@ fn sync(store: &mut Store, paths: &Paths, force: bool, quiet: bool) -> Result<Sy
     Ok(stats)
 }
 
-fn confirm_download() -> Result<bool> {
-    eprintln!(
-        "Semantic search needs the {} embedding model ({}).",
-        semantic::MODEL_REPO,
-        semantic::MODEL_SIZE
-    );
-    eprintln!("It is downloaded once from huggingface.co and then runs fully offline.");
-    if !io::stdin().is_terminal() {
-        eprintln!("Run `claude-resume embed --yes` to download it non-interactively.");
-        return Ok(false);
-    }
-    eprint!("Download it now? [y/N] ");
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    Ok(answer.trim().eq_ignore_ascii_case("y") || answer.trim().eq_ignore_ascii_case("yes"))
-}
-
-/// Keep semantic search up to date after a sync, once `embed` has downloaded the model. A
-/// semantic search is about to load the model anyway, so it embeds what changed first and sees
-/// the newest sessions; everything else leaves that to a detached `embed --background`, so nobody
-/// waits for the model.
-fn update_embeddings(
-    store: &Store,
-    paths: &Paths,
-    stats: &SyncStats,
-    semantic_search: bool,
-) -> Result<()> {
-    if !semantic::model_cached(&paths.models) {
-        return Ok(());
-    }
-    if semantic_search {
-        return embed_stale(store, paths, Embedding::BeforeSearch);
-    }
-    // Cheaper than `semantic::stale`, which compares every session's text with what its vector
-    // was computed from: there is nothing to do if this sync changed no session and every
-    // session has a vector.
-    if stats.parsed == stats.empty && !store.missing_embeddings(semantic::MODEL_KEY)? {
-        return Ok(());
-    }
-    start_background_embed(paths);
-    Ok(())
-}
-
-/// `embed_in_background`, reporting rather than failing: the command itself can go on without it.
-fn start_background_embed(paths: &Paths) -> bool {
-    match embed_in_background(paths) {
-        Ok(()) => true,
-        Err(e) => {
-            eprintln!("claude-resume: could not start embedding new sessions: {e:#}");
-            false
-        }
-    }
-}
-
-/// `claude-resume.log` only ever holds what background embeds report; past this size it starts
-/// over.
-const LOG_LIMIT: u64 = 1 << 20;
-
-/// Start `claude-resume embed --background`, detached: in its own process group, so neither
-/// Ctrl-C nor closing the terminal stops it, and holding none of this process's stdio, so a
-/// caller reading the output (`$(claude-resume search …)`) is not kept waiting for it.
-fn embed_in_background(paths: &Paths) -> Result<()> {
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let log_file = options.open(paths.db.with_extension("log"))?;
-    if log_file.metadata()?.len() > LOG_LIMIT {
-        log_file.set_len(0)?;
-    }
-    let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.args(["embed", "--background"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log_file);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd.spawn()?;
-    // Reaped here if this process outlives it (the picker, or the session it resumes).
-    std::thread::spawn(move || child.wait());
-    Ok(())
-}
-
-/// A line for `claude-resume.log`, which is the stderr of `embed --background`.
-fn log(line: &str) {
-    eprintln!(
-        "{} {line}",
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
-    );
-}
-
-/// Who is embedding, which decides how `embed_stale` waits and what it says.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Embedding {
-    /// `claude-resume embed`: may download the model (the user agreed) and reports what it did.
-    Command,
-    /// A semantic search about to run: embeds a few sessions itself (showing progress on a
-    /// terminal), but never waits for an embed already running and leaves a bigger backlog to the
-    /// background, so the search is never held up for long.
-    BeforeSearch,
-    /// `embed --background`: gives way to an embed already running, and reports to the log.
-    Background,
-}
-
-/// The most sessions a semantic search embeds itself, a few seconds' work.
-#[cfg(feature = "semantic")]
-const EMBED_BEFORE_SEARCH: usize = 10;
-
-#[cfg(feature = "semantic")]
-fn embed_stale(store: &Store, paths: &Paths, by: Embedding) -> Result<()> {
-    use claude_resume::store::FileLock;
-    let interactive = by != Embedding::Background && io::stderr().is_terminal();
-    // One embedder at a time: a second run would only compute the same vectors again.
-    let lock = paths.db.with_extension("embed.lock");
-    let held = match FileLock::try_acquire(&lock)? {
-        Some(held) => held,
-        None if by == Embedding::Background => return Ok(()),
-        None if by == Embedding::BeforeSearch => {
-            still_embedding(semantic::stale(store)?.len());
-            return Ok(());
-        }
-        None => {
-            eprintln!("Waiting for another claude-resume to finish embedding…");
-            FileLock::acquire(&lock)?
-        }
-    };
-    let todo = semantic::stale(store)?;
-    if todo.is_empty() {
-        if by == Embedding::Command {
-            eprintln!("All sessions are embedded.");
-        }
-        return Ok(());
-    }
-    if by == Embedding::BeforeSearch && todo.len() > EMBED_BEFORE_SEARCH {
-        drop(held);
-        if start_background_embed(paths) {
-            still_embedding(todo.len());
-        }
-        return Ok(());
-    }
-    let embedder = semantic::Embedder::load(&paths.models, by == Embedding::Command)?;
-    let started = Instant::now();
-    for (n, (sid, text, hash)) in todo.iter().enumerate() {
-        match embedder.embed_session(text) {
-            Ok(vector) => {
-                store.put_embedding(sid, semantic::MODEL_KEY, hash, &semantic::to_bytes(&vector))?
-            }
-            Err(e) if interactive => eprintln!("\nclaude-resume: could not embed {sid}: {e:#}"),
-            Err(e) => eprintln!("claude-resume: could not embed {sid}: {e:#}"),
-        }
-        if interactive {
-            eprint!("\rEmbedding sessions… {}/{}", n + 1, todo.len());
-        }
-    }
-    if interactive {
-        eprint!("\r\x1b[2K");
-    }
-    let done = format!(
-        "Embedded {} session{} in {:.1}s.",
-        todo.len(),
-        if todo.len() == 1 { "" } else { "s" },
-        started.elapsed().as_secs_f64()
-    );
-    match by {
-        Embedding::Command => eprintln!("{done}"),
-        Embedding::BeforeSearch => {}
-        Embedding::Background => log(&done),
-    }
-    Ok(())
-}
-
-/// Say that a semantic search may miss `n` sessions a background embed has yet to reach.
-#[cfg(feature = "semantic")]
-fn still_embedding(n: usize) {
-    match n {
-        0 => {}
-        1 => eprintln!(
-            "1 session is still being embedded in the background, so these results may miss it."
-        ),
-        n => eprintln!(
-            "{n} sessions are still being embedded in the background, so these results may miss them."
-        ),
-    }
-}
-
-#[cfg(not(feature = "semantic"))]
-fn embed_stale(_store: &Store, _paths: &Paths, _by: Embedding) -> Result<()> {
-    bail!(
-        "this build of claude-resume has no semantic search (built without the `semantic` feature)"
-    )
-}
-
 fn init(paths: &Paths) -> Result<ExitCode> {
     eprintln!("Configuring Claude Code for claude-resume…");
     let mut s = Settings::load(&paths.settings())?;
@@ -506,6 +402,7 @@ fn uninstall(paths: &Paths) -> Result<ExitCode> {
             db.with_file_name(format!("{db_name}-wal")),
             db.with_file_name(format!("{db_name}-shm")),
             db.with_extension("lock"),
+            // Left by the background embedding of older versions' semantic search.
             db.with_extension("embed.lock"),
             db.with_extension("log"),
         ] {
@@ -519,15 +416,16 @@ fn uninstall(paths: &Paths) -> Result<ExitCode> {
     if !removed.is_empty() {
         eprintln!("  ✓ removed the search index ({} files)", removed.len());
     }
-    // Only the model claude-resume downloads, and only from its own directory: one set with
-    // CLAUDE_RESUME_MODELS_DIR may be a cache that other tools share.
-    let model = semantic::model_dir(&paths.models);
-    if model.exists() && paths.models == paths.claude_dir.join("models") {
+    // The embedding model the semantic search of older versions downloaded. Only that model, and
+    // only from claude-resume's own directory: one set with CLAUDE_RESUME_MODELS_DIR may be a
+    // cache that other tools share.
+    let model = paths.legacy_model();
+    if model.exists() && paths.legacy_models == paths.claude_dir.join("models") {
         std::fs::remove_dir_all(&model).with_context(|| format!("removing {}", model.display()))?;
-        let _ = std::fs::remove_dir(&paths.models); // fails, as intended, unless it is now empty
+        let _ = std::fs::remove_dir(&paths.legacy_models); // fails, as intended, unless it is now empty
         eprintln!(
-            "  ✓ removed the embedding model from {}",
-            paths.models.display()
+            "  ✓ removed the embedding model an older version downloaded to {}",
+            paths.legacy_models.display()
         );
     } else if model.exists() {
         eprintln!(

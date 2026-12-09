@@ -4,11 +4,7 @@ use crate::search::{Field, Hit, Mode, Searcher};
 use crate::store::SessionRow;
 use crate::text::Snippet;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
-use std::time::{Duration, Instant};
 
-/// Semantic search embeds the query, so it waits for a pause in typing.
-const SEMANTIC_DEBOUNCE: Duration = Duration::from_millis(250);
-const IDLE_POLL: Duration = Duration::from_millis(500);
 const PAGE: usize = 10;
 pub const PREVIEW_SNIPPETS: usize = 6;
 
@@ -25,13 +21,12 @@ pub struct App<'a> {
     pub hits: Vec<Hit>,
     pub selected: usize,
     pub preview_scroll: u16,
-    /// A message for the status line (e.g. why semantic search is unavailable).
+    /// A message for the status line (e.g. why a search or an index update failed).
     pub status: Option<String>,
     pub outcome: Option<Outcome>,
     /// `(session index, query)` the cached snippets belong to.
     snippets_for: Option<(usize, String)>,
     snippets: Vec<(Field, Snippet)>,
-    pending_since: Option<Instant>,
 }
 
 impl<'a> App<'a> {
@@ -47,7 +42,6 @@ impl<'a> App<'a> {
             outcome: None,
             snippets_for: None,
             snippets: Vec::new(),
-            pending_since: None,
         };
         app.run_search();
         app
@@ -70,9 +64,6 @@ impl<'a> App<'a> {
             KeyCode::Esc => self.outcome = Some(Outcome::Cancel),
             KeyCode::Char('c') if ctrl => self.outcome = Some(Outcome::Cancel),
             KeyCode::Enter => {
-                if self.pending_since.is_some() {
-                    self.run_search();
-                }
                 if let Some(s) = self.selected_session() {
                     self.outcome = Some(Outcome::Resume(Box::new(s.clone())));
                 }
@@ -124,24 +115,6 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Run a debounced search once typing has paused.
-    pub fn tick(&mut self, now: Instant) {
-        if self
-            .pending_since
-            .is_some_and(|since| now.duration_since(since) >= SEMANTIC_DEBOUNCE)
-        {
-            self.run_search();
-        }
-    }
-
-    /// How long the event loop may block waiting for input.
-    pub fn poll_timeout(&self, now: Instant) -> Duration {
-        match self.pending_since {
-            Some(since) => SEMANTIC_DEBOUNCE.saturating_sub(now.duration_since(since)),
-            None => IDLE_POLL,
-        }
-    }
-
     /// Match excerpts for the selected session, computed once per (session, query).
     pub fn snippets(&mut self) -> &[(Field, Snippet)] {
         let Some(hit) = self.hits.get(self.selected) else {
@@ -160,15 +133,10 @@ impl<'a> App<'a> {
     }
 
     fn query_changed(&mut self) {
-        if self.mode == Mode::Semantic && !self.query.trim().is_empty() {
-            self.pending_since = Some(Instant::now());
-        } else {
-            self.run_search();
-        }
+        self.run_search();
     }
 
     pub fn run_search(&mut self) {
-        self.pending_since = None;
         match self.searcher.search(&self.query, self.mode) {
             Ok(hits) => {
                 self.hits = hits;
@@ -181,6 +149,32 @@ impl<'a> App<'a> {
         }
         self.selected = 0;
         self.preview_scroll = 0;
+    }
+
+    /// The background sync finished: reload if it changed anything, keeping the selected session
+    /// selected.
+    pub fn index_updated(&mut self, result: Result<usize, String>) {
+        match result {
+            Ok(0) => {}
+            Ok(_) => {
+                let selected = self.selected_session().map(|s| s.sid.clone());
+                if let Err(e) = self.searcher.reload() {
+                    self.status = Some(format!("{e:#}"));
+                    return;
+                }
+                self.snippets_for = None;
+                self.run_search();
+                if let Some(sid) = selected
+                    && let Some(i) = self
+                        .hits
+                        .iter()
+                        .position(|h| self.searcher.session(h).sid == sid)
+                {
+                    self.selected = i;
+                }
+            }
+            Err(e) => self.status = Some(format!("updating the index failed: {e}")),
+        }
     }
 
     fn move_by(&mut self, delta: isize) {

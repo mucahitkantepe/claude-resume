@@ -16,7 +16,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Bump whenever the schema or the parser's output changes; existing indexes are then rebuilt.
-pub const INDEX_VERSION: i32 = 1;
+/// 2: accent-insensitive index (`dunya` finds `dünya`).
+pub const INDEX_VERSION: i32 = 2;
 
 /// Prompts kept for previews: the first few, then the last few.
 const PREVIEW_HEAD: usize = 8;
@@ -63,7 +64,7 @@ CREATE TABLE content (
 CREATE VIRTUAL TABLE content_fts USING fts5(
     meta, prompts, replies, tools,
     content = 'content', content_rowid = 'id',
-    tokenize = 'trigram'
+    tokenize = 'trigram remove_diacritics 2'
 );
 CREATE TRIGGER content_ai AFTER INSERT ON content BEGIN
     INSERT INTO content_fts(rowid, meta, prompts, replies, tools)
@@ -73,17 +74,6 @@ CREATE TRIGGER content_ad AFTER DELETE ON content BEGIN
     INSERT INTO content_fts(content_fts, rowid, meta, prompts, replies, tools)
     VALUES ('delete', old.id, old.meta, old.prompts, old.replies, old.tools);
 END;
-";
-
-/// Embeddings outlive re-indexing: they are keyed by session id and invalidated by a hash of the
-/// text they were computed from, not dropped whenever a session changes.
-const EMBEDDINGS: &str = "
-CREATE TABLE IF NOT EXISTS embeddings (
-    sid       TEXT PRIMARY KEY,
-    model     TEXT NOT NULL,
-    text_hash TEXT NOT NULL,
-    vector    BLOB NOT NULL
-);
 ";
 
 /// A session as listed and displayed (no searchable text).
@@ -126,7 +116,7 @@ pub enum Progress {
 }
 
 /// A sync commits this often, so an interrupted first index keeps what it finished, the WAL
-/// stays small, and other writers (embedding) only ever wait briefly.
+/// stays small, and other writers only ever wait briefly.
 const COMMIT_FILES: usize = 100;
 const COMMIT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -283,7 +273,9 @@ impl Store {
             tx.execute_batch(SCHEMA)?;
             tx.pragma_update(None, "user_version", INDEX_VERSION)?;
         }
-        tx.execute_batch(EMBEDDINGS)?;
+        // Semantic search kept vectors here; it is gone, so the table goes too, without rebuilding
+        // the rest of the index for it.
+        tx.execute_batch("DROP TABLE IF EXISTS embeddings;")?;
         tx.commit()
     }
 
@@ -296,7 +288,7 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        Ok(version == INDEX_VERSION && embeddings)
+        Ok(version == INDEX_VERSION && !embeddings)
     }
 
     /// Bring the index up to date with the transcripts under `projects`.
@@ -456,59 +448,6 @@ impl Store {
         let rows = stmt.query_map([expr], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
-
-    /// `(sid, title, start of the prompts, stored model, stored text hash)` for every session.
-    #[allow(clippy::type_complexity)]
-    pub fn embedding_sources(
-        &self,
-        prompt_chars: usize,
-    ) -> Result<Vec<(String, String, String, Option<String>, Option<String>)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT s.sid, s.title, substr(c.prompts, 1, ?1), e.model, e.text_hash
-             FROM sessions s JOIN content c ON c.id = s.id LEFT JOIN embeddings e ON e.sid = s.sid
-             ORDER BY s.updated DESC",
-        )?;
-        let rows = stmt.query_map([prompt_chars as i64], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn put_embedding(
-        &self,
-        sid: &str,
-        model: &str,
-        text_hash: &str,
-        vector: &[u8],
-    ) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO embeddings (sid, model, text_hash, vector) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(sid) DO UPDATE SET model = excluded.model, text_hash = excluded.text_hash,
-                 vector = excluded.vector",
-            params![sid, model, text_hash, vector],
-        )?;
-        Ok(())
-    }
-
-    /// Whether some indexed session has no vector computed by `model`: it is new, or was embedded
-    /// by another model.
-    pub fn missing_embeddings(&self, model: &str) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sessions s LEFT JOIN embeddings e ON e.sid = s.sid
-                            WHERE e.model IS NOT ?1)",
-            [model],
-            |r| r.get(0),
-        )?)
-    }
-
-    /// Stored vectors for `model`, for sessions that are still indexed.
-    pub fn embeddings(&self, model: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT e.sid, e.vector FROM embeddings e JOIN sessions s ON s.sid = e.sid WHERE e.model = ?1",
-        )?;
-        let rows = stmt.query_map([model], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
 }
 
 const SESSION_COLUMNS: &str = "SELECT id, sid, path, created, updated, cwd, project, branch, title,
@@ -634,7 +573,6 @@ fn remove(tx: &Transaction, sid: &str) -> Result<()> {
         tx.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
     }
     tx.execute("DELETE FROM skipped WHERE sid = ?1", [sid])?;
-    tx.execute("DELETE FROM embeddings WHERE sid = ?1", [sid])?;
     Ok(())
 }
 
@@ -828,5 +766,35 @@ mod tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, INDEX_VERSION);
+    }
+
+    #[test]
+    fn the_embeddings_table_of_semantic_search_is_dropped_without_a_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("i.db");
+        {
+            let store = Store::open(&db).unwrap();
+            store
+                .conn
+                .execute_batch(
+                    "INSERT INTO sessions (sid, path, file_size, file_mtime_ns, created, updated, cwd,
+                         project, branch, title, prompt_count, turn_count, preview, pr_links)
+                     VALUES ('kept', '/p', 0, 0, 0, 0, '/', 'p', '', 't', 1, 1, '[]', '[]');
+                     CREATE TABLE embeddings (sid TEXT PRIMARY KEY, model TEXT NOT NULL,
+                         text_hash TEXT NOT NULL, vector BLOB NOT NULL);",
+                )
+                .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        let embeddings: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'embeddings')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!embeddings, "embeddings table dropped");
+        assert_eq!(store.len().unwrap(), 1, "the index itself is kept");
     }
 }

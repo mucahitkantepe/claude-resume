@@ -82,24 +82,16 @@ fn screen(app: &mut App, width: u16, height: u16) -> (Vec<String>, (u16, u16)) {
 
 #[test]
 fn starts_with_every_session_newest_first() {
-    let (sb, store) = corpus();
-    let app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "",
-    );
+    let (_sb, store) = corpus();
+    let app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "");
     assert_eq!(app.hits.len(), 3);
     assert_eq!(selected_sid(&app), LAG);
 }
 
 #[test]
 fn typing_filters_and_backspace_widens_again() {
-    let (sb, store) = corpus();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "",
-    );
+    let (_sb, store) = corpus();
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "");
     type_text(&mut app, "terraform");
     assert_eq!(app.hits.len(), 1);
     assert_eq!(selected_sid(&app), "22222222-bbbb-4000-8000-000000000002");
@@ -112,24 +104,16 @@ fn typing_filters_and_backspace_widens_again() {
 
 #[test]
 fn initial_query_is_applied() {
-    let (sb, store) = corpus();
-    let app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Exact,
-        "rebalancing",
-    );
+    let (_sb, store) = corpus();
+    let app = App::new(Searcher::new(&store).unwrap(), Mode::Exact, "rebalancing");
     assert_eq!(app.hits.len(), 1);
     assert_eq!(selected_sid(&app), LAG);
 }
 
 #[test]
 fn navigation_is_clamped_and_resets_the_preview_scroll() {
-    let (sb, store) = corpus();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "",
-    );
+    let (_sb, store) = corpus();
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "");
     app.handle_key(key(KeyCode::Up));
     assert_eq!(app.selected, 0);
     app.handle_key(ctrl('d'));
@@ -154,12 +138,8 @@ fn navigation_is_clamped_and_resets_the_preview_scroll() {
 
 #[test]
 fn enter_resumes_the_selected_session_and_escape_cancels() {
-    let (sb, store) = corpus();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "",
-    );
+    let (_sb, store) = corpus();
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "");
     app.handle_key(key(KeyCode::Down));
     app.handle_key(key(KeyCode::Enter));
     match app.outcome.take() {
@@ -168,23 +148,15 @@ fn enter_resumes_the_selected_session_and_escape_cancels() {
     }
     app.handle_key(key(KeyCode::Esc));
     assert_eq!(app.outcome, Some(Outcome::Cancel));
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "",
-    );
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "");
     app.handle_key(ctrl('c'));
     assert_eq!(app.outcome, Some(Outcome::Cancel));
 }
 
 #[test]
 fn enter_with_no_matches_does_nothing() {
-    let (sb, store) = corpus();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "zzzzzzzz",
-    );
+    let (_sb, store) = corpus();
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "zzzzzzzz");
     assert!(app.hits.is_empty());
     app.handle_key(key(KeyCode::Enter));
     assert_eq!(app.outcome, None);
@@ -192,12 +164,8 @@ fn enter_with_no_matches_does_nothing() {
 
 #[test]
 fn word_deletion() {
-    let (sb, store) = corpus();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "",
-    );
+    let (_sb, store) = corpus();
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "");
     type_text(&mut app, "kafka consumer-lag");
     app.handle_key(ctrl('w'));
     assert_eq!(app.query, "kafka consumer");
@@ -209,76 +177,31 @@ fn word_deletion() {
 
 #[test]
 fn paste_adds_only_the_first_line() {
-    let (sb, store) = corpus();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Exact,
-        "",
-    );
+    let (_sb, store) = corpus();
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Exact, "");
     app.handle_paste("force-unlock\nsecond line ignored");
     assert_eq!(app.query, "force-unlock");
     assert_eq!(app.hits.len(), 1);
 }
 
 #[test]
-fn shift_tab_cycles_modes_and_semantic_explains_what_is_missing() {
-    let (sb, store) = corpus();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "deploy",
-    );
-    app.handle_key(key(KeyCode::BackTab));
-    assert_eq!(app.mode, Mode::Semantic);
-    assert!(app.hits.is_empty());
-    let hint = if cfg!(feature = "semantic") {
-        "claude-resume embed"
-    } else {
-        "without the `semantic` feature"
-    };
-    assert!(
-        app.status.as_deref().unwrap().contains(hint),
-        "{:?}",
-        app.status
-    );
-    let (lines, _) = screen(&mut app, 200, 20);
-    assert!(lines.iter().any(|l| l.contains(hint)), "status line shown");
+fn shift_tab_switches_between_fuzzy_and_exact() {
+    let (_sb, store) = corpus();
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "kafak");
+    assert!(!app.hits.is_empty(), "fuzzy tolerates the typo");
     app.handle_key(key(KeyCode::BackTab));
     assert_eq!(app.mode, Mode::Exact);
+    assert!(app.hits.is_empty(), "exact does not");
     assert_eq!(app.status, None);
     app.handle_key(key(KeyCode::BackTab));
     assert_eq!(app.mode, Mode::Fuzzy);
-}
-
-#[test]
-fn semantic_search_waits_for_a_pause_in_typing() {
-    let (sb, store) = corpus();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Semantic,
-        "",
-    );
-    assert_eq!(app.hits.len(), 3, "empty query lists everything");
-    type_text(&mut app, "deploy");
-    assert_eq!(app.hits.len(), 3, "not searched yet");
-    assert!(app.poll_timeout(Instant::now()) <= Duration::from_millis(250));
-    app.tick(Instant::now());
-    assert_eq!(app.hits.len(), 3, "still typing");
-    app.tick(Instant::now() + Duration::from_secs(1));
-    assert!(
-        app.hits.is_empty() && app.status.is_some(),
-        "searched after the pause"
-    );
+    assert!(!app.hits.is_empty());
 }
 
 #[test]
 fn renders_the_list_and_a_preview_of_the_selected_session() {
-    let (sb, store) = corpus();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "consumer",
-    );
+    let (_sb, store) = corpus();
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "consumer");
     let (lines, _) = screen(&mut app, 160, 30);
     let all = lines.join("\n");
     assert!(all.contains(" fuzzy (1/3) "), "{all}");
@@ -287,7 +210,7 @@ fn renders_the_list_and_a_preview_of_the_selected_session() {
     assert!(all.contains("1 prompt · "), "{all}");
     assert!(all.contains("⎇ fix/lag"));
     assert!(all.contains(&format!("id {LAG}")));
-    assert!(all.contains("PR https://github.com/o/r/pull/42"));
+    assert!(all.contains("PRs r #42"));
     assert!(all.contains("Matches (2):"), "{all}");
     assert!(all.contains("you › why is the kafka consumer lag growing on prod?"));
     assert!(all.contains("claude › The consumer group keeps rebalancing."));
@@ -306,11 +229,7 @@ fn long_lines_wrap_under_their_text_and_long_names_end_in_an_ellipsis() {
         .assistant("ok")
         .write();
     let store = sb.store();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "",
-    );
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "");
     let (lines, _) = screen(&mut app, 160, 30);
     // The preview is the right half: a border, then the content.
     let preview: Vec<String> = lines
@@ -348,12 +267,8 @@ fn long_lines_wrap_under_their_text_and_long_names_end_in_an_ellipsis() {
 
 #[test]
 fn scrolling_the_preview_stops_at_its_end() {
-    let (sb, store) = corpus();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "",
-    );
+    let (_sb, store) = corpus();
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "");
     for _ in 0..50 {
         app.handle_key(ctrl('d'));
     }
@@ -373,12 +288,8 @@ fn scrolling_the_preview_stops_at_its_end() {
 
 #[test]
 fn long_sessions_preview_their_first_and_last_prompts() {
-    let (sb, store) = corpus();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "",
-    );
+    let (_sb, store) = corpus();
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "");
     app.handle_key(key(KeyCode::Down));
     app.handle_key(key(KeyCode::Down));
     assert_eq!(selected_sid(&app), "33333333-cccc-4000-8000-000000000003");
@@ -395,12 +306,8 @@ fn long_sessions_preview_their_first_and_last_prompts() {
 
 #[test]
 fn narrow_terminals_hide_the_preview_and_tiny_ones_still_render() {
-    let (sb, store) = corpus();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "",
-    );
+    let (_sb, store) = corpus();
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "");
     let (lines, _) = screen(&mut app, 80, 24);
     let all = lines.join("\n");
     assert!(!all.contains(" preview "));
@@ -413,12 +320,8 @@ fn narrow_terminals_hide_the_preview_and_tiny_ones_still_render() {
 #[test]
 fn cursor_sits_after_the_query_even_with_non_ascii_input() {
     // 0.4 used the byte length, so `ş` or `é` pushed the cursor too far right.
-    let (sb, store) = corpus();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "",
-    );
+    let (_sb, store) = corpus();
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "");
     type_text(&mut app, "şifre");
     let (_, (x, y)) = screen(&mut app, 160, 30);
     assert_eq!((x, y), (1 + 5, 1));
@@ -429,12 +332,8 @@ fn cursor_sits_after_the_query_even_with_non_ascii_input() {
 
 #[test]
 fn a_long_query_scrolls_so_its_end_and_the_cursor_stay_in_the_box() {
-    let (sb, store) = corpus();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Exact,
-        "",
-    );
+    let (_sb, store) = corpus();
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Exact, "");
     let query = format!(
         "{} kafka consumer lag",
         "speed up the deploy pipeline ".repeat(4)
@@ -463,11 +362,7 @@ fn fuzzy_highlights_land_on_the_matched_letters_after_emoji_and_accents() {
         .assistant("ok")
         .write();
     let store = sb.store();
-    let mut app = App::new(
-        Searcher::new(&store, sb.paths().models).unwrap(),
-        Mode::Fuzzy,
-        "kfk",
-    );
+    let mut app = App::new(Searcher::new(&store).unwrap(), Mode::Fuzzy, "kfk");
     let mut terminal = Terminal::new(TestBackend::new(160, 20)).unwrap();
     terminal.draw(|f| render(f, &mut app)).unwrap();
     let buffer = terminal.backend().buffer();
@@ -491,7 +386,7 @@ fn end_to_end_pick_and_resume_in_a_real_terminal() {
     }
     let (sb, _store) = corpus();
     let tmux = Tmux::start(&sb, "--no-sync");
-    tmux.wait_for("fuzzy (3/3)");
+    tmux.wait_for("fuzzy (3 sessions)");
     tmux.send_literal("consumer lag");
     tmux.wait_for("fuzzy (1/3)");
     tmux.wait_for("Kafka consumer lag on prod");
@@ -518,49 +413,10 @@ fn end_to_end_escape_leaves_without_resuming() {
     }
     let (sb, _store) = corpus();
     let tmux = Tmux::start(&sb, "--no-sync");
-    tmux.wait_for("fuzzy (3/3)");
+    tmux.wait_for("fuzzy (3 sessions)");
     tmux.send_key("Escape");
     tmux.wait_for("picker exited");
     assert!(sb.claude_calls().is_empty());
-}
-
-/// Opened on a semantic query, the picker embeds new sessions before it searches; otherwise it
-/// leaves that to a background embed.
-#[cfg(feature = "semantic")]
-#[test]
-fn end_to_end_the_picker_keeps_semantic_search_up_to_date() {
-    if Command::new("tmux").arg("-V").output().is_err() {
-        eprintln!("skipping: tmux is not installed");
-        return;
-    }
-    let (sb, store) = corpus();
-    common::tiny_model(&sb.claude_dir.join("models"));
-    let embedded = || {
-        store
-            .embeddings(claude_resume::semantic::MODEL_KEY)
-            .unwrap()
-            .len()
-    };
-    let log = sb.claude_dir.join("claude-resume.log");
-
-    let tmux = Tmux::start(&sb, "-m semantic kafka");
-    tmux.wait_for("semantic (");
-    assert_eq!(embedded(), 3, "embedded before the first search");
-    assert!(!log.exists(), "not in the background");
-    drop(tmux);
-
-    sb.session("new").user("one more").write();
-    let tmux = Tmux::start(&sb, "");
-    tmux.wait_for("fuzzy (4/4)");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while embedded() < 4 {
-        assert!(
-            Instant::now() < deadline,
-            "never embedded in the background"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    drop(tmux);
 }
 
 struct Tmux {
@@ -648,4 +504,27 @@ impl Drop for Tmux {
     fn drop(&mut self) {
         let _ = self.tmux(&["kill-server"]);
     }
+}
+
+#[test]
+fn many_prs_take_one_line_grouped_by_repository() {
+    use claude_resume::tui::pr_summary;
+    let links: Vec<String> = (69..90)
+        .map(|n| format!("https://github.com/acme/api/pull/{n}"))
+        .chain(["https://github.com/acme/charts/pull/501".to_string()])
+        .collect();
+    let s = pr_summary(&links).unwrap();
+    assert!(s.starts_with("api #69 #70"), "{s}");
+    assert!(s.ends_with("+10 more"), "{s}");
+    assert_eq!(
+        pr_summary(&[
+            "https://github.com/o/a/pull/1".into(),
+            "https://github.com/o/b/pull/2".into(),
+            "https://github.com/o/a/pull/3/".into(),
+            "https://example.com/x".into(),
+        ])
+        .unwrap(),
+        "a #1 #3 · b #2 · https://example.com/x"
+    );
+    assert_eq!(pr_summary(&[]), None);
 }

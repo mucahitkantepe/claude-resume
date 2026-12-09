@@ -7,7 +7,6 @@ pub mod output;
 pub mod paths;
 pub mod resume;
 pub mod search;
-pub mod semantic;
 pub mod settings;
 pub mod store;
 pub mod text;

@@ -1,5 +1,5 @@
-# claude-resume demo. Run scripts/record-demo.sh, which builds the binary and the made-up
-# sessions this tape expects in target/demo.
+# claude-resume demo. Run scripts/record-demo.sh, which builds the binary, the made-up sessions
+# and the key binding this tape expects in target/demo.
 Output demo.gif
 
 Set FontSize 15
@@ -11,7 +11,7 @@ Set TypingSpeed 60ms
 Set Shell zsh
 
 Hide
-Type "export PATH=$PWD/target/release:$PATH CLAUDE_CONFIG_DIR=$PWD/target/demo/.claude CLAUDE_RESUME_NO_SYNC=1 && clear"
+Type "source target/demo/widget.zsh && clear"
 Enter
 Show
 
@@ -65,6 +65,18 @@ Sleep 0.4s
 Up
 Sleep 1.5s
 
-# Exit
+# Back to the shell
 Escape
-Sleep 0.5s
+Sleep 1s
+
+# The key binding: the picker opens below the prompt, prefilled with what was typed
+Type "grafana"
+Sleep 0.8s
+Ctrl+G
+Sleep 2.5s
+Down
+Sleep 0.6s
+Up
+Sleep 1.5s
+Escape
+Sleep 1.5s

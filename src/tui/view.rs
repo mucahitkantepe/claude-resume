@@ -70,7 +70,12 @@ fn render_list_side(f: &mut Frame, app: &App, area: Rect, compact: bool) {
     })
     .split(area);
 
-    let counts = format!("{}/{}", app.hits.len(), app.total());
+    // With nothing typed every session is listed: say how many there are, not "2000/2000".
+    let counts = if app.query.trim().is_empty() {
+        format!("{} sessions", app.total())
+    } else {
+        format!("{}/{}", app.hits.len(), app.total())
+    };
     if compact {
         let suffix = format!(" │ {} │ {}", counts, app.mode.label());
         let room = (area.width as usize).saturating_sub(2 + 1);
@@ -341,10 +346,10 @@ pub fn preview_lines(
         vec![Span::styled(s.cwd.clone(), muted)],
         width,
     ));
-    for pr in &s.pr_links {
+    if let Some(prs) = pr_summary(&s.pr_links) {
         lines.extend(hang(
-            vec![Span::styled(" PR ", muted)],
-            vec![Span::styled(pr.clone(), muted)],
+            vec![Span::styled(" PRs ", muted)],
+            vec![Span::styled(prs, muted)],
             width,
         ));
     }
@@ -398,6 +403,50 @@ pub fn preview_lines(
         ));
     }
     lines
+}
+
+/// Most PR numbers listed in the preview; a long-running session can link dozens, which used to
+/// fill the whole pane before the prompts.
+const MAX_PRS: usize = 12;
+
+/// The session's PRs on one line, grouped by repository: `api #69 #70 · charts #501`. Links that
+/// aren't GitHub pull requests are shown as they are.
+pub fn pr_summary(links: &[String]) -> Option<String> {
+    if links.is_empty() {
+        return None;
+    }
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for link in links.iter().take(MAX_PRS) {
+        let (repo, number) = match link
+            .trim_end_matches('/')
+            .rsplit_once("/pull/")
+            .and_then(|(repo, n)| Some((repo.rsplit('/').next()?, n)))
+        {
+            Some((repo, n)) if n.chars().all(|c| c.is_ascii_digit()) => {
+                (repo.to_string(), format!("#{n}"))
+            }
+            _ => (String::new(), link.clone()),
+        };
+        match groups.iter_mut().find(|(r, _)| *r == repo && !r.is_empty()) {
+            Some((_, numbers)) => numbers.push(number),
+            None => groups.push((repo, vec![number])),
+        }
+    }
+    let mut out = groups
+        .iter()
+        .map(|(repo, numbers)| {
+            if repo.is_empty() {
+                numbers.join(" ")
+            } else {
+                format!("{repo} {}", numbers.join(" "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if links.len() > MAX_PRS {
+        out.push_str(&format!(" +{} more", links.len() - MAX_PRS));
+    }
+    Some(out)
 }
 
 /// `content` broken into lines of at most `width` columns between words, after `prefix` on the
@@ -574,12 +623,12 @@ impl HighlightTerms {
         let hl = base.fg(Theme::HIGHLIGHT).add_modifier(Modifier::BOLD);
         let mut spans = Vec::new();
         let mut last = 0;
-        for m in re.find_iter(s) {
-            if m.start() > last {
-                spans.push(Span::styled(s[last..m.start()].to_string(), base));
+        for m in text::match_ranges(re, s) {
+            if m.start > last {
+                spans.push(Span::styled(s[last..m.start].to_string(), base));
             }
-            spans.push(Span::styled(m.as_str().to_string(), hl));
-            last = m.end();
+            spans.push(Span::styled(s[m.clone()].to_string(), hl));
+            last = m.end;
         }
         if last < s.len() {
             spans.push(Span::styled(s[last..].to_string(), base));
