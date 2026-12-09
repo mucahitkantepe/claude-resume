@@ -124,10 +124,8 @@ pub fn write_text(
             if s.prompt_count == 1 { "" } else { "s" }
         ));
         meta.push(time::span(s.created, s.updated, now));
-        match hit.kind {
-            MatchKind::Near => meta.push("near match".into()),
-            MatchKind::Semantic => meta.push(format!("similarity {:.2}", hit.score)),
-            _ => {}
+        if hit.kind == MatchKind::Near {
+            meta.push("near match".into());
         }
         writeln!(out, "   {}", meta.join(" · "))?;
         for (field, snippet) in searcher.snippets(s, query, SNIPPETS_PER_RESULT)? {

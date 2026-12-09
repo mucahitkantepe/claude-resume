@@ -2,7 +2,6 @@
 
 mod common;
 
-use claude_resume::semantic;
 use claude_resume::store::{FileLock, Progress, Store};
 use common::{Sandbox, append};
 use serde_json::json;
@@ -367,70 +366,6 @@ fn concurrent_syncs_from_several_processes_agree() {
         store.fts_ids("\"kafka\"").unwrap().len(),
         40,
         "full-text index consistent with the table"
-    );
-}
-
-#[test]
-fn embeddings_survive_reindexing_and_go_stale_when_the_text_changes() {
-    // 0.4 stored vectors in the sessions row, so any change to a session wiped its embedding.
-    let sb = Sandbox::new();
-    let path = sb
-        .session("e")
-        .user("deploy the terraform stack")
-        .assistant("ok")
-        .write();
-    sb.session("f")
-        .user("bake sourdough")
-        .assistant("ok")
-        .write();
-    let paths = sb.paths();
-    let mut store = Store::open(&paths.db).unwrap();
-    store.sync(&paths.projects(), false).unwrap();
-    for (sid, text, hash) in semantic::stale(&store).unwrap() {
-        assert!(text.contains(if sid == "e" { "terraform" } else { "sourdough" }));
-        store
-            .put_embedding(
-                &sid,
-                semantic::MODEL_KEY,
-                &hash,
-                &semantic::to_bytes(&[1.0, 0.0]),
-            )
-            .unwrap();
-    }
-    assert!(semantic::stale(&store).unwrap().is_empty());
-
-    append(
-        &path,
-        &[
-            json!({"type": "assistant", "message": {"id": "m9", "content": [{"type": "text", "text": "a reply does not change the embedded text"}]}}),
-        ],
-    );
-    store.sync(&paths.projects(), false).unwrap();
-    assert_eq!(
-        store.embeddings(semantic::MODEL_KEY).unwrap().len(),
-        2,
-        "vectors kept across re-indexing"
-    );
-    assert!(semantic::stale(&store).unwrap().is_empty());
-
-    append(
-        &path,
-        &[json!({"type": "user", "message": {"content": "now also set up monitoring"}})],
-    );
-    store.sync(&paths.projects(), false).unwrap();
-    let stale: Vec<String> = semantic::stale(&store)
-        .unwrap()
-        .into_iter()
-        .map(|(sid, ..)| sid)
-        .collect();
-    assert_eq!(stale, ["e"], "a new prompt changes the embedded text");
-
-    fs::remove_file(&path).unwrap();
-    store.sync(&paths.projects(), false).unwrap();
-    assert_eq!(
-        store.embeddings(semantic::MODEL_KEY).unwrap().len(),
-        1,
-        "vectors of deleted sessions are not returned"
     );
 }
 

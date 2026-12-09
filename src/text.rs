@@ -2,8 +2,11 @@
 
 use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::LazyLock;
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
 
 /// CSI (`ESC [ … final`), OSC (`ESC ] … BEL|ST`) and two-byte escape sequences.
 static ESCAPES: LazyLock<Regex> = LazyLock::new(|| {
@@ -99,7 +102,81 @@ pub fn strip_system_reminders(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// A case-insensitive regex matching any of `terms` literally, longest alternative first.
+/// Lower-case `s` and strip its diacritics (`Dünya` → `dunya`, `İ` → `i`), the way the search
+/// index compares text.
+pub fn fold(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
+    s.to_lowercase()
+        .nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .collect()
+}
+
+/// Whether a character separates words. `_` does too, so `mv` is a word in `refreshable_mv`.
+pub fn is_separator(c: char) -> bool {
+    !c.is_alphanumeric()
+}
+
+/// Whether `needle` occurs in `haystack` as a whole word (both already [`fold`]ed).
+pub fn contains_word(haystack: &str, needle: &str) -> bool {
+    !needle.is_empty()
+        && haystack.match_indices(needle).any(|(i, m)| {
+            haystack[..i].chars().next_back().is_none_or(is_separator)
+                && haystack[i + m.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(is_separator)
+        })
+}
+
+/// Terms this short only match whole words: `go` should not find every `google`.
+pub const WHOLE_WORD_MAX_CHARS: usize = 2;
+
+/// Base letter → every precomposed Latin letter that folds to it (`u` → `ùúûüũūŭůűų…`).
+static VARIANTS: LazyLock<HashMap<char, String>> = LazyLock::new(|| {
+    let mut map: HashMap<char, String> = HashMap::new();
+    for c in (0xC0..=0x24F_u32)
+        .chain(0x1E00..=0x1EFF)
+        .filter_map(char::from_u32)
+    {
+        let mut parts = c.nfd();
+        let Some(base) = parts.next() else { continue };
+        if base != c && parts.all(is_combining_mark) && base.is_ascii_alphabetic() {
+            let base = base.to_ascii_lowercase();
+            let entry = map.entry(base).or_insert_with(|| base.to_string());
+            // Both cases: `İ` has no simple case folding to `i`, so case-insensitive
+            // matching alone would not find it.
+            for v in std::iter::once(c).chain(c.to_lowercase()) {
+                if !is_combining_mark(v) && !entry.contains(v) {
+                    entry.push(v);
+                }
+            }
+        }
+    }
+    map
+});
+
+/// A pattern for `term` that, like the index, ignores case and diacritics.
+fn folded_pattern(term: &str) -> String {
+    let mut out = String::new();
+    for c in fold(term).chars() {
+        match VARIANTS.get(&c) {
+            Some(variants) => {
+                out.push('[');
+                out.push_str(variants);
+                out.push(']');
+            }
+            None => out.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    out
+}
+
+/// A regex matching any of `terms`, ignoring case and diacritics, longest alternative first.
+/// Terms of up to [`WHOLE_WORD_MAX_CHARS`] only match as whole words. Use [`match_ranges`] to
+/// read the matches: whole-word alternatives include the separator around them.
 pub fn terms_regex<S: AsRef<str>>(terms: &[S]) -> Option<Regex> {
     let mut parts: Vec<&str> = terms
         .iter()
@@ -110,15 +187,41 @@ pub fn terms_regex<S: AsRef<str>>(terms: &[S]) -> Option<Regex> {
         return None;
     }
     parts.sort_by_key(|t| std::cmp::Reverse(t.len()));
-    let pattern = parts
-        .iter()
-        .map(|t| regex::escape(t))
-        .collect::<Vec<_>>()
-        .join("|");
-    RegexBuilder::new(&pattern)
+    parts.dedup();
+    let (words, rest): (Vec<&str>, Vec<&str>) = parts
+        .into_iter()
+        .partition(|t| t.chars().count() <= WHOLE_WORD_MAX_CHARS);
+    let join = |ts: &[&str]| {
+        ts.iter()
+            .map(|t| folded_pattern(t))
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    let mut alternatives = Vec::new();
+    if !rest.is_empty() {
+        alternatives.push(format!("(?P<t>{})", join(&rest)));
+    }
+    if !words.is_empty() {
+        alternatives.push(format!(
+            r"(?:^|[^\p{{Alphabetic}}\p{{N}}])(?P<w>{})(?:$|[^\p{{Alphabetic}}\p{{N}}])",
+            join(&words)
+        ));
+    }
+    RegexBuilder::new(&alternatives.join("|"))
         .case_insensitive(true)
         .build()
         .ok()
+}
+
+/// Byte ranges of the terms `re` (from [`terms_regex`]) matches in `s`.
+pub fn match_ranges<'a>(re: &'a Regex, s: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+    re.captures_iter(s).filter_map(|c| {
+        c.name("t")
+            .or_else(|| c.name("w"))
+            .or_else(|| c.get(0))
+            .map(|m| m.range())
+            .filter(|r| !r.is_empty())
+    })
 }
 
 /// One excerpt of a longer text, flattened to a single line, with the byte ranges of the matched
@@ -157,13 +260,10 @@ pub fn snippets(text: &str, re: &Regex, radius: usize, max: usize) -> Vec<Snippe
         return out;
     }
     let mut window: Option<Window> = None;
-    for m in re.find_iter(text) {
-        if m.as_str().is_empty() {
-            continue;
-        }
-        let entry = entry_around(text, m.range());
-        let mut start = back(text, m.start(), radius).max(entry.start);
-        let end = forward(text, m.end(), radius).min(entry.end);
+    for m in match_ranges(re, text) {
+        let entry = entry_around(text, m.clone());
+        let mut start = back(text, m.start, radius).max(entry.start);
+        let end = forward(text, m.end, radius).min(entry.end);
         if let Some(w) = &mut window
             && w.entry == entry
             && start <= w.end
@@ -171,13 +271,13 @@ pub fn snippets(text: &str, re: &Regex, radius: usize, max: usize) -> Vec<Snippe
             if end - w.start <= radius * 3 {
                 // Close enough to share the excerpt while it stays a readable size.
                 w.end = w.end.max(end);
-                w.ranges.push(m.range());
+                w.ranges.push(m.clone());
                 continue;
             }
-            if m.start() < w.end {
+            if m.start < w.end {
                 // Already within the excerpt's trailing context.
-                w.end = w.end.max(m.end());
-                w.ranges.push(m.range());
+                w.end = w.end.max(m.end);
+                w.ranges.push(m.clone());
                 continue;
             }
             start = w.end;
@@ -192,7 +292,7 @@ pub fn snippets(text: &str, re: &Regex, radius: usize, max: usize) -> Vec<Snippe
             entry,
             start,
             end,
-            ranges: vec![m.range()],
+            ranges: vec![m],
         });
     }
     out.extend(window.map(|w| w.build(text)));

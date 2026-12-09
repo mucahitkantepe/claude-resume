@@ -5,6 +5,7 @@ mod common;
 use claude_resume::search::{Field, MatchKind, Mode, Searcher};
 use claude_resume::store::Store;
 use common::Sandbox;
+use predicates::prelude::*;
 use serde_json::json;
 
 fn corpus() -> (Sandbox, Store) {
@@ -97,8 +98,8 @@ fn sids<'a>(searcher: &'a Searcher, query: &str, mode: Mode) -> Vec<&'a str> {
 
 #[test]
 fn empty_query_lists_everything_newest_first() {
-    let (sb, store) = corpus();
-    let s = Searcher::new(&store, sb.paths().models).unwrap();
+    let (_sb, store) = corpus();
+    let s = Searcher::new(&store).unwrap();
     let all = find(&s, "   ", Mode::Fuzzy);
     assert_eq!(all.len(), 10);
     assert_eq!(all[0], ("newest", MatchKind::Recent));
@@ -107,8 +108,8 @@ fn empty_query_lists_everything_newest_first() {
 
 #[test]
 fn exact_is_a_case_insensitive_substring_match() {
-    let (sb, store) = corpus();
-    let s = Searcher::new(&store, sb.paths().models).unwrap();
+    let (_sb, store) = corpus();
+    let s = Searcher::new(&store).unwrap();
     assert_eq!(
         sids(&s, "KAFKA", Mode::Exact),
         ["kafka-lag", "kafka-retention"]
@@ -124,8 +125,8 @@ fn exact_is_a_case_insensitive_substring_match() {
 #[test]
 fn all_terms_must_match_in_any_order_and_any_part_of_the_session() {
     // 0.4 searched the whole query as one literal string, so word order changed the results.
-    let (sb, store) = corpus();
-    let s = Searcher::new(&store, sb.paths().models).unwrap();
+    let (_sb, store) = corpus();
+    let s = Searcher::new(&store).unwrap();
     assert_eq!(sids(&s, "kafka lag", Mode::Exact), ["kafka-lag"]);
     assert_eq!(sids(&s, "lag kafka", Mode::Exact), ["kafka-lag"]);
     assert_eq!(
@@ -138,8 +139,8 @@ fn all_terms_must_match_in_any_order_and_any_part_of_the_session() {
 
 #[test]
 fn quoted_phrases_and_exclusions() {
-    let (sb, store) = corpus();
-    let s = Searcher::new(&store, sb.paths().models).unwrap();
+    let (_sb, store) = corpus();
+    let s = Searcher::new(&store).unwrap();
     assert_eq!(sids(&s, r#""consumer lag""#, Mode::Exact), ["kafka-lag"]);
     assert!(sids(&s, r#""lag consumer""#, Mode::Exact).is_empty());
     assert_eq!(sids(&s, "kafka -retention", Mode::Exact), ["kafka-lag"]);
@@ -155,8 +156,8 @@ fn quoted_phrases_and_exclusions() {
 
 #[test]
 fn tool_calls_tool_output_queued_prompts_and_long_pastes_are_searchable() {
-    let (sb, store) = corpus();
-    let s = Searcher::new(&store, sb.paths().models).unwrap();
+    let (_sb, store) = corpus();
+    let s = Searcher::new(&store).unwrap();
     assert_eq!(
         sids(&s, "kafka-consumer-groups", Mode::Exact),
         ["kafka-lag"],
@@ -182,8 +183,8 @@ fn tool_calls_tool_output_queued_prompts_and_long_pastes_are_searchable() {
 
 #[test]
 fn non_ascii_text_matches() {
-    let (sb, store) = corpus();
-    let s = Searcher::new(&store, sb.paths().models).unwrap();
+    let (_sb, store) = corpus();
+    let s = Searcher::new(&store).unwrap();
     assert_eq!(sids(&s, "şifre", Mode::Exact), ["turkish"]);
     assert_eq!(
         sids(&s, "ŞIFRE", Mode::Exact),
@@ -194,13 +195,22 @@ fn non_ascii_text_matches() {
 }
 
 #[test]
-fn terms_shorter_than_three_characters_match_titles_projects_and_branches_only() {
-    let (sb, store) = corpus();
-    let s = Searcher::new(&store, sb.paths().models).unwrap();
+fn short_terms_match_whole_words_only() {
+    let (_sb, store) = corpus();
+    let s = Searcher::new(&store).unwrap();
     assert_eq!(
         sids(&s, "ui", Mode::Exact),
         ["react-ui"],
         "title 'Login form UI'; 'build'/'quickly' in replies don't count"
+    );
+    assert_eq!(
+        sids(&s, "ms", Mode::Exact),
+        ["kafka-lag"],
+        "a two-letter word in the conversation: max.poll.interval.ms"
+    );
+    assert!(
+        sids(&s, "ma", Mode::Exact).is_empty(),
+        "not inside 'materialized'"
     );
     assert_eq!(
         sids(&s, "fix", Mode::Exact)[..2],
@@ -211,8 +221,8 @@ fn terms_shorter_than_three_characters_match_titles_projects_and_branches_only()
 
 #[test]
 fn title_matches_rank_above_newer_content_matches() {
-    let (sb, store) = corpus();
-    let s = Searcher::new(&store, sb.paths().models).unwrap();
+    let (_sb, store) = corpus();
+    let s = Searcher::new(&store).unwrap();
     assert_eq!(
         find(&s, "terraform", Mode::Exact),
         [
@@ -242,7 +252,7 @@ fn sessions_with_the_query_as_a_phrase_rank_above_scattered_matches() {
         .assistant("Added the flag; the consumer side needs no change.")
         .write();
     store.sync(&sb.projects(), false).unwrap();
-    let s = Searcher::new(&store, sb.paths().models).unwrap();
+    let s = Searcher::new(&store).unwrap();
     for mode in [Mode::Exact, Mode::Fuzzy] {
         assert_eq!(
             find(&s, "kafka consumer lag", mode),
@@ -279,8 +289,8 @@ fn sessions_with_the_query_as_a_phrase_rank_above_scattered_matches() {
 
 #[test]
 fn fuzzy_tolerates_typos_in_titles_and_long_words_without_false_positives() {
-    let (sb, store) = corpus();
-    let s = Searcher::new(&store, sb.paths().models).unwrap();
+    let (_sb, store) = corpus();
+    let s = Searcher::new(&store).unwrap();
     let kafka = find(&s, "kfka", Mode::Fuzzy);
     assert!(
         kafka.contains(&("kafka-retention", MatchKind::Title))
@@ -289,8 +299,8 @@ fn fuzzy_tolerates_typos_in_titles_and_long_words_without_false_positives() {
     );
     assert_eq!(
         find(&s, "postgress", Mode::Fuzzy),
-        [("postgres", MatchKind::Near)],
-        "extra letter"
+        [("postgres", MatchKind::Title)],
+        "extra letter (the title is the first prompt, which names postgres)"
     );
     assert_eq!(
         find(&s, "rebalancnig", Mode::Fuzzy),
@@ -312,8 +322,8 @@ fn fuzzy_tolerates_typos_in_titles_and_long_words_without_false_positives() {
 
 #[test]
 fn hostile_queries_are_treated_as_text() {
-    let (sb, store) = corpus();
-    let s = Searcher::new(&store, sb.paths().models).unwrap();
+    let (_sb, store) = corpus();
+    let s = Searcher::new(&store).unwrap();
     let queries = [
         "\"",
         "\"\"",
@@ -354,8 +364,8 @@ fn hostile_queries_are_treated_as_text() {
 
 #[test]
 fn snippets_show_where_the_match_is() {
-    let (sb, store) = corpus();
-    let s = Searcher::new(&store, sb.paths().models).unwrap();
+    let (_sb, store) = corpus();
+    let s = Searcher::new(&store).unwrap();
     let row = store.find("kafka-lag").unwrap().unwrap();
 
     let snippets = s.snippets(&row, "rebalancing", 3).unwrap();
@@ -388,18 +398,111 @@ fn snippets_show_where_the_match_is() {
 }
 
 #[test]
-fn semantic_mode_without_the_model_explains_itself_and_downloads_nothing() {
-    let (sb, store) = corpus();
-    let models = sb.paths().models;
-    let s = Searcher::new(&store, models.clone()).unwrap();
-    let err = s
-        .search("deploying infrastructure", Mode::Semantic)
-        .unwrap_err();
-    let expected = if cfg!(feature = "semantic") {
-        "claude-resume embed"
-    } else {
-        "without the `semantic` feature"
-    };
-    assert!(format!("{err:#}").contains(expected), "{err:#}");
-    assert!(!models.exists(), "nothing was downloaded");
+fn typos_shorter_than_seven_letters_and_missing_letters_are_corrected() {
+    let (_sb, store) = corpus();
+    let s = Searcher::new(&store).unwrap();
+    // A swapped pair in a short word, matched in the title and the conversation.
+    let kafka = sids(&s, "kafak", Mode::Fuzzy);
+    assert!(
+        kafka.contains(&"kafka-lag") && kafka.contains(&"kafka-retention"),
+        "{kafka:?}"
+    );
+    // A missing letter: corrected towards a word of the titles and prompts.
+    assert!(sids(&s, "terrafrm", Mode::Fuzzy).contains(&"terraform"));
+    assert!(
+        sids(&s, "rebalancng", Mode::Fuzzy).is_empty(),
+        "'rebalancing' is in no title or prompt"
+    );
+    assert!(
+        sids(&s, "kafak", Mode::Exact).is_empty(),
+        "exact mode has no tolerance"
+    );
+}
+
+#[test]
+fn punctuation_and_wildcards_around_words_are_ignored() {
+    let (_sb, store) = corpus();
+    let s = Searcher::new(&store).unwrap();
+    for query in ["kafka?", "kafka,", "(kafka)", "kafka*", "kafka."] {
+        assert_eq!(
+            sids(&s, query, Mode::Exact),
+            ["kafka-lag", "kafka-retention"],
+            "{query}"
+        );
+    }
+    assert!(
+        sids(&s, "\"kafka?\"", Mode::Exact).is_empty(),
+        "quoted stays literal"
+    );
+}
+
+#[test]
+fn accents_are_ignored_both_ways() {
+    let (_sb, store) = corpus();
+    let s = Searcher::new(&store).unwrap();
+    assert_eq!(sids(&s, "sifre", Mode::Exact), ["turkish"]);
+    assert_eq!(sids(&s, "ŞİFRE", Mode::Exact), ["turkish"]);
+    assert_eq!(sids(&s, "gönderiliyor", Mode::Exact), ["turkish"]);
+    assert_eq!(sids(&s, "gonderiliyor", Mode::Exact), ["turkish"]);
+    let row = store.find("turkish").unwrap().unwrap();
+    let snippets = s.snippets(&row, "sifre", 3).unwrap();
+    assert!(
+        snippets[0].1.marked("[", "]").contains("[şifre]"),
+        "highlighted despite the accent: {snippets:?}"
+    );
+}
+
+#[test]
+fn snippets_show_every_term_rather_than_the_commonest() {
+    let sb = Sandbox::new();
+    let filler: String = (0..12)
+        .map(|i| format!("the consumer is fine in run {i}\n\n"))
+        .collect();
+    sb.session("mixed")
+        .user(&filler)
+        .user("the rebalance happens when the consumer is slow")
+        .assistant("ok")
+        .write();
+    let store = sb.store();
+    let s = Searcher::new(&store).unwrap();
+    let row = store.find("mixed").unwrap().unwrap();
+    let shown: Vec<String> = s
+        .snippets(&row, "consumer rebalance", 3)
+        .unwrap()
+        .iter()
+        .map(|(_, s)| s.marked("[", "]"))
+        .collect();
+    assert!(shown.iter().any(|s| s.contains("[rebalance]")), "{shown:?}");
+    let shown: Vec<String> = s
+        .snippets(&row, "how is the rebalance", 3)
+        .unwrap()
+        .iter()
+        .map(|(_, s)| s.marked("[", "]"))
+        .collect();
+    assert!(
+        shown.iter().all(|s| !s.contains("[the]")),
+        "stopwords aren't highlighted: {shown:?}"
+    );
+}
+
+#[test]
+fn cli_exclusions_can_be_separate_arguments() {
+    let (sb, _store) = corpus();
+    for args in [
+        &["search", "kafka", "-retention"][..],
+        &["search", "kafka", "-retention", "-n", "5"],
+        &["search", "-retention", "kafka", "--max=5"],
+        &["search", "-m", "exact", "kafka", "-retention"],
+    ] {
+        sb.cmd().args(args).assert().success().stdout(
+            predicates::str::contains("1 session matches")
+                .and(predicates::str::contains("kafka consumer lag")),
+        );
+    }
+    // `-nightly` used to be read as `-n ightly`, and `-mv` as `-m v`.
+    sb.cmd()
+        .args(["search", "kafka", "-nightly"])
+        .assert()
+        .success();
+    sb.cmd().args(["search", "kafka", "-mv"]).assert().success();
 }

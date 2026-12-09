@@ -328,35 +328,6 @@ fn version_matches_the_manifest() {
         .stdout(format!("claude-resume {}\n", env!("CARGO_PKG_VERSION")));
 }
 
-#[test]
-fn embed_never_downloads_without_consent() {
-    let sb = sandbox_with_sessions();
-    if !cfg!(feature = "semantic") {
-        for args in [&["embed"][..], &["search", "deploy", "-m", "semantic"]] {
-            sb.cmd()
-                .args(args)
-                .assert()
-                .failure()
-                .stderr(predicate::str::contains("without the `semantic` feature"));
-        }
-        return;
-    }
-    // stdin is not a terminal here, so there is nobody to ask: it must refuse, not download.
-    sb.cmd()
-        .arg("embed")
-        .write_stdin("y\n")
-        .assert()
-        .success()
-        .stderr(predicate::str::contains("embed --yes").and(predicate::str::contains("Cancelled")));
-    assert!(!sb.claude_dir.join("models").exists());
-    sb.cmd()
-        .args(["search", "deploy", "-m", "semantic"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("claude-resume embed"));
-    assert!(!sb.claude_dir.join("models").exists());
-}
-
 mod init_and_uninstall {
     use super::*;
 
@@ -460,7 +431,7 @@ mod init_and_uninstall {
     fn uninstall_leaves_a_shared_model_cache_alone() {
         let sb = sandbox_with_sessions();
         let shared = sb.root.join("hf-cache");
-        let model = claude_resume::semantic::model_dir(&shared);
+        let model = shared.join(claude_resume::paths::LEGACY_MODEL_DIR);
         fs::create_dir_all(&model).unwrap();
         sb.cmd()
             .arg("uninstall")
@@ -493,7 +464,7 @@ mod init_and_uninstall {
             fs::write(sb.claude_dir.join(leftover), "").unwrap();
         }
         let models = sb.claude_dir.join("models");
-        let model = claude_resume::semantic::model_dir(&models);
+        let model = models.join(claude_resume::paths::LEGACY_MODEL_DIR);
         fs::create_dir_all(model.join("snapshots/abc")).unwrap();
         fs::write(model.join("snapshots/abc/model.safetensors"), "weights").unwrap();
         let other_model = models.join("models--someone--else");

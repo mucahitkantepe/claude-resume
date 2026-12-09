@@ -28,10 +28,6 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
-      - name: Build without the semantic model
-        run: |
-          cargo clippy --all-targets --locked --no-default-features -- -D warnings
-          cargo test --locked --no-default-features
       - name: Lint the shell scripts
         if: runner.os == 'Linux'
         run: shellcheck install.sh scripts/record-demo.sh
